@@ -14,6 +14,8 @@ import 'package:path/path.dart' as p;
 import 'package:video_player/video_player.dart';
 import 'package:just_audio/just_audio.dart';
 
+import 'clipboard_link_watcher.dart';
+
 void main() => runApp(const MediaProApp());
 
 class MediaDatabase {
@@ -396,8 +398,11 @@ class MediaProHome extends StatefulWidget {
   State<MediaProHome> createState() => _MediaProHomeState();
 }
 
-class _MediaProHomeState extends State<MediaProHome> {
+class _MediaProHomeState extends State<MediaProHome>
+    with WidgetsBindingObserver {
   final link = TextEditingController();
+  final clipboardWatcher = ClipboardLinkWatcher();
+  final downloadQueue = <String>[];
   final dio = Dio();
   final files = <MediaFile>[];
   final history = <String>[];
@@ -454,8 +459,65 @@ class _MediaProHomeState extends State<MediaProHome> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _restoreLibrary();
     _restoreToolbarPreferences();
+    _syncClipboardSilently();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncClipboardSilently();
+    }
+  }
+
+  Future<void> _syncClipboardSilently() async {
+    final newUrl = await clipboardWatcher.checkForNewUrl();
+    if (newUrl != null && mounted && link.text.trim().isEmpty) {
+      setState(() => link.text = newUrl);
+    }
+  }
+
+  List<String> _extractUrls(String raw) {
+    final parts = raw
+        .split(RegExp(r'[\r\n\s]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final unique = <String>[];
+    for (final item in parts) {
+      final uri = Uri.tryParse(item);
+      if (uri != null &&
+          ['http', 'https'].contains(uri.scheme) &&
+          uri.host.isNotEmpty &&
+          !unique.contains(item)) {
+        unique.add(item);
+      }
+    }
+    return unique;
+  }
+
+  void _enqueueUrls(List<String> urls) {
+    if (urls.isEmpty) return;
+    setState(() {
+      for (final url in urls) {
+        if (!downloadQueue.contains(url)) {
+          downloadQueue.add(url);
+        }
+      }
+      link.clear();
+    });
+    _pumpDownloadQueue();
+  }
+
+  Future<void> _pumpDownloadQueue() async {
+    if (busy || downloadQueue.isEmpty) return;
+    final nextUrl = downloadQueue.removeAt(0);
+    await _download(overrideUrl: nextUrl);
+    if (mounted && downloadQueue.isNotEmpty) {
+      _pumpDownloadQueue();
+    }
   }
 
   String? _resolveCookiesPath() {
@@ -917,8 +979,16 @@ class _MediaProHomeState extends State<MediaProHome> {
     });
   }
 
-  Future<void> _download() async {
-    final value = link.text.trim();
+  Future<void> _download({String? overrideUrl}) async {
+    final rawInput = overrideUrl ?? link.text.trim();
+    if (overrideUrl == null) {
+      final batchUrls = _extractUrls(rawInput);
+      if (batchUrls.length > 1) {
+        _enqueueUrls(batchUrls);
+        return;
+      }
+    }
+    final value = rawInput.trim();
     final uri = Uri.tryParse(value);
     if (uri == null ||
         !['http', 'https'].contains(uri.scheme) ||
@@ -1068,32 +1138,6 @@ class _MediaProHomeState extends State<MediaProHome> {
     }
   }
 
-  bool _isDirectMediaUrl(String value) {
-    final uri = Uri.tryParse(value);
-    if (uri == null) return false;
-    final path = uri.path.toLowerCase();
-    return RegExp(r'\.(mp4|m4v|mov|mkv|webm|avi|mp3|m4a|aac|wav|flac|opus)$')
-        .hasMatch(path);
-  }
-
-  bool _canDownloadDirectly(String value) {
-    if (!_isDirectMediaUrl(value)) return false;
-    if (downloadType != 'Audio') return true;
-
-    final uri = Uri.tryParse(value);
-    if (uri == null) return false;
-    final ext = p.extension(uri.path).replaceFirst('.', '').toLowerCase();
-    final selected = format == 'Original' ? 'mp3' : format.toLowerCase();
-    const audioExtensions = {
-      'mp3',
-      'm4a',
-      'aac',
-      'wav',
-      'flac',
-      'opus',
-    };
-    return audioExtensions.contains(ext) && ext == selected;
-  }
 
   Future<void> _downloadWithYtDlp(String value) async {
     const tool = '/home/sopheaphuon/.local/mediapro-tools/bin/yt-dlp';
@@ -1580,6 +1624,33 @@ class _MediaProHomeState extends State<MediaProHome> {
     }
   }
 
+  bool _isDirectMediaUrl(String value) {
+    final uri = Uri.tryParse(value);
+    if (uri == null) return false;
+    final path = uri.path.toLowerCase();
+    return RegExp(r'\.(mp4|m4v|mov|mkv|webm|avi|mp3|m4a|aac|wav|flac|opus)$')
+        .hasMatch(path);
+  }
+
+  bool _canDownloadDirectly(String value) {
+    if (!_isDirectMediaUrl(value)) return false;
+    if (downloadType != 'Audio') return true;
+
+    final uri = Uri.tryParse(value);
+    if (uri == null) return false;
+    final ext = p.extension(uri.path).replaceFirst('.', '').toLowerCase();
+    final selected = format == 'Original' ? 'mp3' : format.toLowerCase();
+    const audioExtensions = {
+      'mp3',
+      'm4a',
+      'aac',
+      'wav',
+      'flac',
+      'opus',
+    };
+    return audioExtensions.contains(ext) && ext == selected;
+  }
+
   Future<void> _import() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.media,
@@ -1691,6 +1762,7 @@ class _MediaProHomeState extends State<MediaProHome> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     downloadWatchdog?.cancel();
     activeProcess?.kill(ProcessSignal.sigterm);
     link.dispose();
@@ -1848,9 +1920,13 @@ class _MediaProHomeState extends State<MediaProHome> {
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(4)),
                 ),
-                onPressed: busy ? null : _pasteLink,
+                onPressed: _pasteLink,
                 icon: const Icon(Icons.link, size: 19),
-                label: const Text('Paste Link'),
+                label: Text(
+                  downloadQueue.isEmpty
+                      ? 'Paste Link'
+                      : 'Paste Link (+${downloadQueue.length})',
+                ),
               ),
               const SizedBox(width: 16),
               Container(
@@ -1861,8 +1937,15 @@ class _MediaProHomeState extends State<MediaProHome> {
                   shape: BoxShape.circle,
                 ),
                 child: IconButton(
-                  tooltip: 'Download',
-                  onPressed: busy ? null : _download,
+                  tooltip: 'Download / Queue',
+                  onPressed: () {
+                    final urls = _extractUrls(link.text);
+                    if (urls.isNotEmpty) {
+                      _enqueueUrls(urls);
+                    } else if (!busy) {
+                      _download();
+                    }
+                  },
                   icon: const Icon(Icons.download_rounded,
                       color: Color(0xff4e4e4e), size: 22),
                 ),
@@ -2917,6 +3000,7 @@ class _MediaProHomeState extends State<MediaProHome> {
     if (!mounted) return;
     setState(() {
       busy = false;
+      downloadQueue.clear();
       status = 'Download cancelled';
       _updateActiveMedia(status: 'Cancelled', progress: progress);
     });
@@ -2957,7 +3041,11 @@ class _MediaProHomeState extends State<MediaProHome> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    busy ? 'Downloading...' : 'Download manager ready',
+                    busy
+                        ? (downloadQueue.isEmpty
+                            ? 'Downloading...'
+                            : 'Downloading (${downloadQueue.length} queued)...')
+                        : 'Download manager ready',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -3558,6 +3646,7 @@ class _MediaProHomeState extends State<MediaProHome> {
       pageBuilder: (dialogContext, animation, secondaryAnimation) =>
           _LinkAnalysisDialog(
         controller: link,
+        clipboardWatcher: clipboardWatcher,
         palette: widget.palette,
         accent: widget.accent,
         downloadType: downloadType,
@@ -3603,13 +3692,23 @@ class _MediaProHomeState extends State<MediaProHome> {
         );
       },
     );
-    if (accepted == true) await _download();
+    if (accepted == true) {
+      final urls = _extractUrls(link.text);
+      if (urls.length > 1) {
+        _enqueueUrls(urls);
+      } else if (urls.length == 1) {
+        _enqueueUrls(urls);
+      } else {
+        await _download();
+      }
+    }
   }
 }
 
 class _LinkAnalysisDialog extends StatefulWidget {
   const _LinkAnalysisDialog({
     required this.controller,
+    required this.clipboardWatcher,
     required this.palette,
     required this.accent,
     required this.downloadType,
@@ -3622,6 +3721,7 @@ class _LinkAnalysisDialog extends StatefulWidget {
   });
 
   final TextEditingController controller;
+  final ClipboardLinkWatcher clipboardWatcher;
   final AppPalette palette;
   final Color accent;
   final String downloadType;
@@ -3663,19 +3763,15 @@ class _LinkAnalysisDialogState extends State<_LinkAnalysisDialog> {
   @override
   void initState() {
     super.initState();
-    if (widget.controller.text.trim().isEmpty) {
-      Clipboard.getData(Clipboard.kTextPlain).then((clipboard) {
-        if (!mounted) return;
-        final candidate = clipboard?.text?.trim() ?? '';
-        final uri = Uri.tryParse(candidate);
-        if (uri != null &&
-            uri.hasAuthority &&
-            ['http', 'https'].contains(uri.scheme)) {
-          widget.controller.text = candidate;
-          setState(() {});
-        }
-      }).catchError((_) {});
-    }
+    widget.clipboardWatcher.checkForNewUrl().then((newUrl) {
+      if (!mounted || newUrl == null) return;
+      if (widget.controller.text.trim().isEmpty) {
+        widget.controller.text = newUrl;
+      } else if (!widget.controller.text.contains(newUrl)) {
+        widget.controller.text = '${widget.controller.text.trim()}\n$newUrl';
+      }
+      setState(() {});
+    }).catchError((_) {});
   }
 
   @override
@@ -3700,13 +3796,14 @@ class _LinkAnalysisDialogState extends State<_LinkAnalysisDialog> {
       setState(() => error = 'Paste a valid media URL.');
       return;
     }
+    final firstUrl = value.split(RegExp(r'[\r\n\s]+')).first.trim();
     _analyzeProcess?.kill(ProcessSignal.sigterm);
     setState(() {
       analyzing = true;
       error = null;
     });
     final result = await widget.onAnalyze(
-      value,
+      firstUrl,
       singleItemOnly: singleItemOnly,
       onProcessStarted: (process) => _analyzeProcess = process,
     );
@@ -3797,12 +3894,28 @@ class _LinkAnalysisDialogState extends State<_LinkAnalysisDialog> {
                   children: [
                     const Expanded(
                       child: Text(
-                        'Add download',
+                        'Add download (supports multiple links)',
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                    ),
+                    IconButton(
+                      tooltip: 'Clear & dismiss clipboard',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () {
+                        final current = widget.controller.text.trim();
+                        if (current.isNotEmpty) {
+                          widget.clipboardWatcher.dismissCurrent(current);
+                        }
+                        widget.controller.clear();
+                        setState(() {
+                          analysis = null;
+                          error = null;
+                        });
+                      },
+                      icon: const Icon(Icons.clear_all, size: 20),
                     ),
                     IconButton(
                       tooltip: 'Close',
@@ -3824,14 +3937,16 @@ class _LinkAnalysisDialogState extends State<_LinkAnalysisDialog> {
                       child: TextField(
                         controller: widget.controller,
                         autofocus: true,
-                        keyboardType: TextInputType.url,
+                        maxLines: 3,
+                        minLines: 1,
+                        keyboardType: TextInputType.multiline,
                         decoration: const InputDecoration(
-                          hintText: 'https://example.com/video',
+                          hintText:
+                              'https://example.com/video (one or more links)',
                           prefixIcon: Icon(Icons.link),
                           isDense: true,
                           border: OutlineInputBorder(),
                         ),
-                        onSubmitted: (_) => _analyze(),
                       ),
                     ),
                     const SizedBox(width: 10),
@@ -4078,7 +4193,7 @@ class _LinkAnalysisDialogState extends State<_LinkAnalysisDialog> {
                     ),
                     const SizedBox(width: 8),
                     FilledButton.icon(
-                      onPressed: analysis == null
+                      onPressed: widget.controller.text.trim().isEmpty
                           ? null
                           : () async {
                               await widget.onConfirmed(
@@ -4099,7 +4214,7 @@ class _LinkAnalysisDialogState extends State<_LinkAnalysisDialog> {
                         minimumSize: const Size(150, 42),
                       ),
                       icon: const Icon(Icons.download_rounded),
-                      label: const Text('Download'),
+                      label: const Text('Download / Queue'),
                     ),
                   ],
                 ),
