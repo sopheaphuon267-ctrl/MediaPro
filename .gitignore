@@ -1,0 +1,8 @@
+.env
+*.env
+backend/.env
+backend/node_modules/
+frontend/build/
+frontend/.dart_tool/
+cookies.txt
+*.log

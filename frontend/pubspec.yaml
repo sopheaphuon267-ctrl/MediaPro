@@ -1,0 +1,29 @@
+name: mediapro_downloader
+description: Personal media library and authorized direct-file downloader.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  dio: ^5.7.0
+  path_provider: ^2.1.5
+  video_player: ^2.9.2
+  just_audio: ^0.9.42
+  file_picker: ^8.1.4
+  permission_handler: ^11.3.1
+  shared_preferences: ^2.3.3
+  url_launcher: ^6.3.1
+  sqflite_common_ffi: ^2.3.4
+  path: ^1.9.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
